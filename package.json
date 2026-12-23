@@ -1,6 +1,6 @@
 {
   "name": "magpie-stepx-studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Step Studio (studio.stepx.com) as a magpie provider, called the way its own page calls it: the signed-in browser's session cookie is the credential, and each request is one turn of the account's own Studio project.",
   "license": "MIT",
