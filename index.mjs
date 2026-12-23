@@ -52,8 +52,9 @@ const modelInfo = (name) => ({
   reasoning: false,
   attachment: false,
   modalities: { input: ['text'], output: ['text'] },
-  // One message in the page's composer is at most 100000 characters, about this many tokens of a conversation.
-  limit: { context: 24000, output: 8192 },
+  // What a conversation may hold, as tokens. A message is at most BYTE_LIMIT bytes of UTF-8 (lib/tools.js); measured
+  // on 2026-12-21, four bytes of a long message read as about a token, so one at that limit reads as under 170000.
+  limit: { context: 160000, output: 8192 },
   cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
 })
 

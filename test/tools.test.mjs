@@ -1,7 +1,7 @@
 // The request → message → reply conversions: `node --test test/`
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { BAD, Invalid, Plan, Unusable, WEB_LIMIT, catalogFor, history, interpret, isMultiline, json, plan, signature, units, validate } from '../lib/tools.js'
+import { BAD, BYTE_LIMIT, Invalid, Plan, Unusable, UNFIT, bytes, catalogFor, history, interpret, isMultiline, json, plan, roughly, signature, validate } from '../lib/tools.js'
 
 const fn = (name, parameters = { type: 'object', properties: {}, additionalProperties: false }, description = 'does ' + name) => ({ type: 'function', function: { name, description, parameters } })
 const question = (content) => [{ role: 'user', content }]
@@ -96,15 +96,28 @@ test('fit: a long library of tools is shortened, a conversation never is', () =>
   const big = (n) => Array.from({ length: n }, (_, i) => fn('tool_' + i, { type: 'object', properties: { arg: { type: 'string', description: 'd'.repeat(400), title: 'T', examples: ['x'] } } }, 'D'.repeat(500)))
   const turns = history([{ role: 'user', content: '长'.repeat(3000) }])
   const [full] = plan({ tools: big(3) }, turns)
-  assert.ok(units(full) < 26000)
+  assert.ok(bytes(full) < 26000)
   assert.ok(full.includes('"title"'), 'a catalog that fits goes whole')
   assert.ok(full.includes('长'.repeat(3000)))
-  const [short] = plan({ tools: big(160) }, turns)
-  assert.ok(units(short) <= WEB_LIMIT, 'fitted under the composer limit: ' + units(short))
+  // 700 tools are 750 KB as declared: fitted under the limit by shortening their documentation
+  const [short] = plan({ tools: big(700) }, turns)
+  assert.ok(bytes(short) <= BYTE_LIMIT, 'fitted under the message limit: ' + bytes(short))
   assert.ok(short.includes('长'.repeat(3000)), 'every turn stays')
-  assert.ok(short.includes('tool_159'))
+  assert.ok(short.includes('tool_699'))
   assert.ok(!short.includes('"title"'))
-  assert.throws(() => plan({ tools: big(5000) }, turns), (e) => e instanceof Invalid && e.message.includes('网页长度上限'))
+  // What no shortening fits
+  assert.throws(() => plan({ tools: big(20000) }, turns), (e) => e instanceof Invalid && e.message.startsWith(UNFIT) && e.message.includes('20000 个工具'))
+})
+
+test('a message is measured in bytes of UTF-8, and read as about four bytes to a token', () => {
+  assert.equal(BYTE_LIMIT, 720000)
+  assert.equal(bytes('abc'), 3)
+  assert.equal(bytes('字'.repeat(10)), 30, 'a Chinese character is three bytes and one character')
+  assert.equal(bytes('😀'), 4, 'an emoji is four bytes and two UTF-16 code units')
+  assert.equal(roughly('a'.repeat(4000)), 1000)
+  assert.equal(roughly('字'.repeat(400)), 300)
+  // As the service tallies of the long messages it took: 193000 tokens for 850000 bytes of English, 210000 for 893932 of Chinese
+  assert.ok(roughly('a'.repeat(850000)) / 193000 < 1.11 && roughly('字'.repeat(297977)) / 210000 < 1.07)
 })
 
 test('signature: a schema as a type notation', () => {

@@ -2,6 +2,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFake, FAKE_TICKET } from './fake-studio.mjs'
+import { BYTE_LIMIT } from '../lib/tools.js'
 
 let fake
 let plugin
@@ -53,9 +54,11 @@ test('what magpie is told of the provider and its models', async () => {
     reasoning: false,
     attachment: false,
     modalities: { input: ['text'], output: ['text'] },
-    limit: { context: 24000, output: 8192 },
+    limit: { context: 160000, output: 8192 },
     cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
   })
+  // What is said of a model's size is no more than one message may hold: BYTE_LIMIT bytes read as about four bytes a token
+  assert.ok(p.models.auto.limit.context * 4 <= BYTE_LIMIT, 'a model says it takes more than one message may hold')
   // What the user set for a model stays.
   cfg.provider['stepx-studio'].models['step-5'].name = '我改的名字'
   await plugin.config(cfg)
@@ -83,6 +86,22 @@ test('the models the service offers now, by their own names; the known ones with
   assert.deepEqual(Object.keys(await plugin.provider.models(given, {})), ['step-5', 'deepseek-flash[1m]', 'auto'])
   // A list that cannot be read is not an empty one; a cookie no longer taken says so
   await assert.rejects(plugin.provider.models(given, { auth: { type: 'api', key: 'stale' } }), (e) => e.signIn === 'expired')
+})
+
+test('the record as magpie hands it back after a restart: the size set for a model there stays', async () => {
+  // magpie's own shape (seen in its log, 2026-12-21): models by id, each said with `limit` and `cost`, not in the plugin's words.
+  const record = {
+    id: 'stepx-studio',
+    models: {
+      'step-5': { id: 'step-5', providerID: 'stepx-studio', name: 'Step 5', cost: { input: 0, output: 0, cache: 0 }, limit: { context: 100000, output: 4096 } },
+      auto: { id: 'auto', providerID: 'stepx-studio', name: 'Auto', limit: { context: 160000, output: 8192 } },
+    },
+  }
+  const out = await plugin.provider.models(record, { auth: { type: 'api', key: FAKE_TICKET } })
+  assert.deepEqual(Object.keys(out), ['auto', 'step-5', 'deepseek-flash[1m]'])
+  assert.deepEqual(out['step-5'].limit, { context: 100000, output: 4096 })
+  assert.equal(out['step-5'].tool_call, true, 'what the record did not carry is still said')
+  assert.deepEqual(out['deepseek-flash[1m]'].limit, { context: 160000, output: 8192 }, 'a model the record did not have gets this release’s size')
 })
 
 test('signing in: the cookie is checked with the service, then kept with who the account is', async () => {

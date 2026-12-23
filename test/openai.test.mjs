@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startFake, FAKE_TICKET } from './fake-studio.mjs'
 import { StepStudio, StudioError } from '../lib/studio.js'
 import { NOT_AGAIN, ONLINE_TEXT, PREFIX, RETRY_STOP, StudioChat, TAG, TIMEOUT_TEXT, TOO_LONG } from '../lib/openai.js'
-import { BAD, history, json, units } from '../lib/tools.js'
+import { BAD, BYTE_LIMIT, UNFIT, bytes, history, json } from '../lib/tools.js'
 
 let fake
 beforeEach(async () => {
@@ -245,12 +245,17 @@ test('what the service says of a failure, as a status', async () => {
   // The request itself at fault: 422, which no gateway asks again
   assert.deepEqual(of('内容过长', failed('内容过长', 'CORE_MODEL_TOO_LONG')), [422, 'api_error', null, 'Step Studio 本轮失败：内容过长'])
   assert.deepEqual(of('输入内容未通过审核', failed('输入内容未通过审核', 'CORE_CONTENT_REVIEW_INPUT_BLOCKED')), [422, 'api_error', null, 'Step Studio 本轮失败：输入内容未通过审核'])
+  // A message too big for the service's review, refused before the turn began (seen on one of 1083578 bytes)
+  assert.deepEqual(of('内容超过审核大小限制', failed('内容超过审核大小限制', 'CORE_CONTENT_REVIEW_TOO_LARGE')), [422, 'api_error', null, 'Step Studio 本轮失败：内容超过审核大小限制'])
+  assert.deepEqual(chat.translate(new StudioError('内容超过审核大小限制', { frame: { type: 'turn.failed', payload: failed('内容超过审核大小限制', 'CORE_CONTENT_REVIEW_TOO_LARGE') }, refused: true })).status, 422)
   // The login
   assert.deepEqual(of('未登录', failed('未登录', 'CORE_UNAUTHORIZED')), [401, 'authentication_error', 'expired', 'Step Studio 本轮失败：未登录'])
   // A passing fault, or a conversation gone stale (made anew on the next try): 502, worth another try
   assert.deepEqual(of('模型服务超时', failed('模型服务超时', 'CORE_MODEL_SERVICE_TIMEOUT')), [502, 'api_error', null, 'Step Studio 本轮失败：模型服务超时'])
   assert.deepEqual(of('会话不存在', failed('会话不存在', 'CORE_SITE_SESSION_NOT_FOUND')), [502, 'api_error', null, 'Step Studio 本轮失败：会话不存在'])
   assert.deepEqual(of('服务开小差了', undefined), [502, 'api_error', null, 'Step Studio 本轮失败：服务开小差了'])
+  // A turn that began and failed in the agent (seen on a message of 1048500 bytes): worth another try, elsewhere
+  assert.deepEqual(of('本轮执行失败（服务暂时不可用）。文件改动已保存，请稍后重新发送。', failed('本轮执行失败（服务暂时不可用）。文件改动已保存，请稍后重新发送。', 'CORE_TURN_SDK_FAILED')), [502, 'api_error', null, 'Step Studio 本轮失败：本轮执行失败（服务暂时不可用）。文件改动已保存，请稍后重新发送。'])
   // A message the service would not take at all
   assert.deepEqual(chat.translate(new StudioError('请求过于频繁', { frame: { type: 'error', payload: { error: '请求过于频繁' } }, refused: true })).status, 429)
 })
@@ -481,20 +486,41 @@ test('what cannot be asked is 400, before anything is sent', async () => {
     '自动重试已停止',
   )
   assert.equal(RETRY_STOP.includes('自动重试已停止'), true)
+  // As is a retry of what is said of a catalog that could not be fitted, in this release's words and in the previous one's
+  for (const said of [UNFIT + '918936/720000 字节，含 20000 个工具）。请缩短历史或减少工具。', '精简后仍超过网页长度上限（120000/100000，含 5000 个工具）。请缩短历史或减少工具。']) {
+    await bad(
+      {
+        model: 'step-5',
+        messages: [{ role: 'user', content: '原问题' }, { role: 'assistant', content: '回答' }, { role: 'user', content: `Error occurred: ${said}. Please try a different approach.` }],
+      },
+      '自动重试已停止',
+    )
+  }
   assert.equal(sent().length, 0)
 })
 
-test('a message longer than the page’s composer holds is refused before anything is made for it', async () => {
+test('a message longer than the service takes in one is refused before anything is made for it', async () => {
   const { chat } = setup()
-  const res = await post(chat, ask('字'.repeat(100000)))
-  assert.equal(res.status, 400)
-  assert.equal((await res.json()).error.message, TOO_LONG)
+  const over = await post(chat, ask('字'.repeat(300000)))
+  assert.equal(over.status, 400)
+  assert.equal((await over.json()).error.message, TOO_LONG)
   assert.equal(fake.state.projects.size, 0, 'no project made')
   assert.equal(sent().length, 0)
-  // At the limit itself (the plugin's own prefix counted) it goes
-  const edge = await done(chat, ask('字'.repeat(100000 - PREFIX.length)))
-  assert.equal(edge.choices[0].message.content, '回声：' + '字'.repeat(100000 - PREFIX.length))
-  assert.equal(units(sent()[0].payload.chatSend.text), 100000)
+  // Measured in bytes of UTF-8: fewer characters than what goes below, more bytes
+  assert.ok(300000 < BYTE_LIMIT - bytes(PREFIX))
+  assert.equal((await post(chat, ask('a'.repeat(BYTE_LIMIT - bytes(PREFIX) + 1)))).status, 400)
+  // At the limit itself (the plugin's own prefix counted) it goes, in either language
+  const room = BYTE_LIMIT - bytes(PREFIX)
+  for (const [unit, text] of [
+    ['a', 'a'.repeat(room)],
+    ['字', '字'.repeat(Math.floor(room / 3)) + 'a'.repeat(room % 3)],
+  ]) {
+    assert.equal(bytes(PREFIX + text), BYTE_LIMIT, unit)
+    const edge = await done(chat, ask(text))
+    assert.equal(edge.choices[0].message.content, '回声：' + text)
+    assert.equal(bytes(sent().at(-1).payload.chatSend.text), BYTE_LIMIT)
+  }
+  assert.equal(fake.state.projects.size, 1, 'both went to the one project the plugin keeps')
 })
 
 test('one request too many is 429, not a queue', async () => {

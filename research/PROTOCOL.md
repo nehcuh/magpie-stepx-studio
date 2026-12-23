@@ -228,6 +228,7 @@ createdAt, lastActiveAt   RFC3339 时间
 
 - 项目已被删除：在 `project.switch` 时就回上面这帧（没有 `seq`，没有 `sessionId`）。
 - 会话不存在：回 `{"error":"会话不存在","errorCode":"CORE_SITE_SESSION_NOT_FOUND"}`，同样没有 `sessionId`，会来两次。
+- 一条消息超过审核的大小上限：回 `{"error":"内容超过审核大小限制","errorCode":"CORE_CONTENT_REVIEW_TOO_LARGE"}`，同样在开轮之前（1.9 秒）。`[probe]` 2026-12-21，见第 5 节。
 
 **错误码。** 页面脚本里一共列了 793 个 `CORE_*` 错误码，和调用有关的几个：
 
@@ -236,19 +237,53 @@ CORE_CREDIT_QUOTA_EXCEEDED        额度用完            CORE_SANDBOX_QUOTA_EXC
 CORE_PROJECT_CAPACITY_EXCEEDED    项目数到顶          CORE_PROJECT_DAILY_CREATE_LIMIT_EXCEEDED  当天建项目数到顶
 CORE_MCP_RELAY_RATE_LIMITED       中继限流            CORE_MODEL_TOO_LONG               输入太长
 CORE_CONTENT_EMPTY                内容为空            CORE_CONTENT_REVIEW_INPUT_BLOCKED / OUTPUT_BLOCKED  内容审查
+CORE_CONTENT_REVIEW_TOO_LARGE     内容超过审核大小    CORE_TURN_SDK_FAILED              一轮执行失败（"服务暂时不可用"）
 CORE_MODEL_SERVICE_ERROR / TIMEOUT / UNREACHABLE / BAD_RESPONSE    模型服务出错
 CORE_UNAUTHORIZED  CORE_USER_BANNED  CORE_UNAVAILABLE  CORE_UNREACHABLE
 CORE_WORKSPACE_TURN_RUNNING  CORE_TURN_STOP_PENDING  CORE_PROJECT_DELETED  CORE_SITE_SESSION_NOT_FOUND
 ```
 
 额度类、限流类的码本次没有在线上触发过（不去故意耗用户的额度），插件按码和文字里的关键词归类（`lib/openai.js` 的 `verdict()`）。
+`CORE_CONTENT_REVIEW_TOO_LARGE` 和 `CORE_TURN_SDK_FAILED` 是测长度时在线上见到的（第 5 节）。
 
 ## 5. 长度上限
 
-输入框是一个 `maxLength: W = 1e5` 的 textarea，即**一条消息最多 100000 个 UTF-16 码元**。`[bundle]`
+输入框是一个 `maxLength: W = 1e5` 的 textarea，页面自己把一条消息限制在 100000 个 UTF-16 码元。`[bundle]`
+这是页面的限制，不是服务端的：合并后的文本（前缀 + 可用函数 + 对话记录）远超过这个数时，服务端照收。`[probe]`
 
-- 插件发的是整段合并后的文本（前缀 + 可用函数 + 对话记录），所以按合并后的长度算，超过就在本地拒绝（HTTP 400），不去打扰服务端。
-- 线上验证过 80814 个字符和 74400 个字符的消息都能正常完成一轮；没有试过超过 100000 的消息（保留页面自己的上限）。`[probe]`
+**实测**（2026-12-21，`step-5`，同一个测试项目，每条消息各开一个新会话；消息 = 一句"不要用工具，只回复结尾标记"的指示 +
+编号的填充文本 + 一个随机的结尾标记；脚本 `research/tools/lenprobe.mjs`）：
+
+| 内容 | UTF-16 码元 | UTF-8 字节 | 结果 | 耗时（`ack` 在） | 会话累计计数 |
+|---|---|---|---|---|---|
+| 中文 20 万字 | 200000 | 541756 | 完成，回答"收到 K-ZH-200000-…" | 28.3 秒（3.2 秒） | 157262 |
+| 英文 85 万字符 | 850000 | 850000 | 完成，回答"received K-EN-850000-…" | 46.4 秒（7.5 秒） | 222832 |
+| 中文 33 万字 | 330000 | 893932 | 完成，回答"收到 K-ZH-330000-…" | 24.6 秒（4.1 秒） | 239897 |
+| 英文 1048500 字符 | 1048500 | 1048500 | `ack`、`chat.queued`、`turn.progress` 之后 `turn.failed` | 13.7 秒（6.6 秒） | — |
+| 中文 40 万字 | 400000 | 1083578 | 开轮之前就被拒 | 1.9 秒 | — |
+
+- **审核卡的是字节数，不是字符数。** 1048500 个英文字符开到了一轮，400000 个汉字（1083578 字节）却连轮都没开：
+  门槛在 1048500 到 1083578 字节之间，也就是 1 MiB 上下。被拒的帧（`[probe]`）：
+
+  ```json
+  {"type":"turn.failed","projectId":"p_…","sessionId":"s_…","turnId":"t_…",
+   "payload":{"turnFailed":{"error":"内容超过审核大小限制","errorCode":"CORE_CONTENT_REVIEW_TOO_LARGE"}}}
+  ```
+
+- **过了审核不等于跑得完。** 1048500 字节的那一轮在 13.7 秒时失败：
+
+  ```json
+  {"error":"本轮执行失败（服务暂时不可用）。文件改动已保存，请稍后重新发送。","errorCode":"CORE_TURN_SDK_FAILED"}
+  ```
+
+- **确定能完成的最大消息**是 893932 字节的中文和 850000 字节的英文，结尾标记都原样记得。会话累计计数减去 agent 自带的约 3 万，
+  一条消息读作 193000（英文，4.4 字节一个 token）到 210000（中文，4.26 字节一个 token）token。耗时随长度涨：这三次是 25–46 秒，
+  小消息是 10–26 秒（第 6 节）。
+- **服务端把整条消息存下来了。** 重放 850000 字节那个会话，`message.append`（`kind:"user"`）的 `delta` 和 `doc.blocks[0].text`
+  都是完整的 850000 个字符。`[probe]`
+- 插件据此把单条消息的上限定在 **720000 字节**（UTF-8，`lib/tools.js` 的 `BYTE_LIMIT`），给读起来更密的文本留余量；
+  给客户端声明的上下文是 160000 token（`index.mjs` 的 `limit`）。
+- 850000 到 1048500 字节之间没有再试，另外两个模型没有测长度；被拒和失败的轮是否计入额度没有查到（第 8 节）。
 
 ## 6. 实测数字（2026-12-21，同一个账号）
 
@@ -259,6 +294,9 @@ CORE_WORKSPACE_TURN_RUNNING  CORE_TURN_STOP_PENDING  CORE_PROJECT_DELETED  CORE_
 | 新会话的第一轮（冷启动） | 多数 10–26 秒，慢的时候到 40 秒：排队 + 加载技能 + 约 3 万 token 的提示词首次读入 | `[measure]` |
 | 同一项目里两个请求同时冷启动 | 各约 13 秒 | `[measure]` |
 | 几分钟内用过的会话再发一轮（续聊） | 2–4 秒 | `[measure]` |
+| 新会话的第一轮，消息长 110102 字节（插件经 magpie 网关发的） | 16.9 秒，这一轮计数 48524 | `[measure]` magpie 的 app.log |
+| 新会话的第一轮，消息长 541756、893932 字节的中文 | 28.3、24.6 秒 | `[measure]` 第 5 节 |
+| 新会话的第一轮，消息长 850000 字节的英文 | 46.4 秒 | `[measure]` 第 5 节 |
 
 会话闲置几分钟后进入 `reclaimed`，之后的下一轮又是冷启动。一轮完成时 `totalTokens` 的增量：冷启动一轮 29876，紧接着的续聊一轮 30728（累计 60859）。
 
@@ -284,7 +322,10 @@ Chat Completions 的 `tools` / `tool_choice` / `response_format` 在服务端没
 
 - `_uticket` 的确切有效期（只看到约 30 天）以及"续期"行为：登录失效后只能重新登录、重新填票据。
 - 页面之外的连接为什么每帧收两遍；实时流为什么会中途停推。只知道重放总能补回来。
-- 额度怎么折算：`context.update` 的计数与账号额度之间的关系没有文档；只见到额度相关的错误码。
+- 额度怎么折算：`context.update` 的计数与账号额度之间的关系没有文档；只见到额度相关的错误码。页面脚本里也没有读取余额的接口（`[bundle]`），
+  所以测长度时被拒的那一轮（审核超限）和失败的那一轮（`CORE_TURN_SDK_FAILED`）算不算额度，没有查到。
+- 单条消息的确切上限：只知道审核的门槛在 1048500 和 1083578 字节之间；850000 到 1048500 字节之间没有再试，每试一次都是账号的一轮。
+  另外两个模型（`deepseek-flash[1m]`、`auto`）没有测长度。模型自己的上下文窗口多大没有文档，855000 是会话累计计数的上限，不是窗口大小。
 - `PATCH /projects/{id}/mode`、`GET /projects/{id}/history`、`kit.apply` 等只在页面脚本里见过，没有在线上调用。
 - 同一枚票据在浏览器页面和插件里同时用是可行的（早期探测时浏览器一直开着同一个项目的页面，插件试跑期间也开着）；
   但同一账号大量并发会不会触发风控，没有试。
@@ -302,6 +343,8 @@ Chat Completions 的 `tools` / `tool_choice` / `response_format` 在服务端没
 /tmp/stepx-work/turn-method.txt              页面自己"跑一轮"的方法（从脚本块里抽出）
 /tmp/stepx-work/codes.txt                    793 个 CORE_* 错误码
 /tmp/stepx-work/live-t1..t3.log              插件的线上试跑记录
+/tmp/stepx-work/len-{zh200000,en850000,zh330000,en1048500,zh400000}.log   长度实测五次的逐帧记录（第 5 节）
+/tmp/stepx-work/len-results.jsonl           同上的结果汇总
 /tmp/stepx-dl/auth/cookie_header.txt         当时的 Cookie（0600）
 ```
 
@@ -317,6 +360,8 @@ Chat Completions 的 `tools` / `tool_choice` / `response_format` 在服务端没
 | `ctx.py`、`slice.py`、`strlits.py`、`typelits.py`、`cases.py` | 在压缩后的脚本里找上下文、字符串表、枚举 |
 | `wsraw.mjs` | 裸 socket：`--ticket-file FILE --project ID [--text TEXT] [--resume JSON] [--seconds N]`，逐帧打印 |
 | `probe.mjs` | 用 `lib/studio.js` 走一遍：`--ticket-file FILE --project ID --text TEXT [--model step-5] [--keep]` |
+| `lenprobe.mjs` | 长度实测：`--ticket-file FILE --project NAME --chars N [--lang zh\|en] [--keep] [--out FILE]`，在一个新会话里发一条正好 N 个码元的消息，逐帧打印，用完删除会话。`--dry` 只构造消息，不联网 |
+| `lenprobe-preflight.mjs` | 把 `lenprobe.mjs` 先对着 `test/fake-studio.mjs` 走一遍：只发一条、整条、发给自己建的那个会话 |
 | `serve.mjs` | 不经 magpie，把插件的前端单独起成一个 OpenAI 兼容服务 |
 | `cookies_to_header.py OUT` | 把浏览器导出的 Cookie 写成请求头文件（只打印名字和长度） |
 
